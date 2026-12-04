@@ -66,11 +66,13 @@ class SatelliteTrajectoryBuilder:
         tolerance_minutes: float = 7.5,
         patch_size: int = 32,
         gee_client: Optional[GEEClient] = None,
+        availability_latency_minutes: float = 0.0,
     ):
         self.window_hours = window_hours
         self.step_minutes = step_minutes
         self.tolerance_seconds = tolerance_minutes * 60.0
         self.patch_size = patch_size
+        self.availability_latency = timedelta(minutes=availability_latency_minutes)
         self.gee_client = gee_client or GEEClient(patch_size=patch_size)
 
         # Generate a causal history ending at prediction time, e.g.
@@ -100,6 +102,7 @@ class SatelliteTrajectoryBuilder:
         Appends frame records to the manifest if provided.
         """
         event_dt = datetime.fromisoformat(observation.timestamp.replace("Z", "+00:00"))
+        latest_available = event_dt - self.availability_latency
         event_id = f"{station_meta.station_id}_{event_dt.strftime('%Y%m%d%H%M')}"
 
         frames_data: List[List[List[List[float]]]] = []
@@ -121,7 +124,9 @@ class SatelliteTrajectoryBuilder:
                 storm_intensity=storm_intensity,
             )
 
-            if image_result is not None:
+            if image_result is not None and datetime.fromisoformat(
+                image_result["matched_time_utc"].replace("Z", "+00:00")
+            ) <= latest_available:
                 # Frame successfully acquired within tolerance (FR2.4)
                 status = "ok"
                 frames_data.append(image_result["data"])

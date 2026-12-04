@@ -102,6 +102,9 @@ class FlashFloodPipelineRunner:
             tolerance_minutes=sat_cfg["tolerance_minutes"],
             patch_size=sat_cfg["patch_size_pixels"],
             gee_client=satellite_client,
+            availability_latency_minutes=self.pipeline_config.get("data_availability", {}).get(
+                "goes_latency_minutes", 0.0
+            ),
         )
         self.model = MultimodalFlashFloodNet(config=self.model_config)
         self.training_report: Dict[str, Any] = {
@@ -195,6 +198,9 @@ class FlashFloodPipelineRunner:
         )
 
         events_with_trajectories = []
+        ghcnh_latency_minutes = self.pipeline_config.get("data_availability", {}).get(
+            "ghcnh_latency_minutes", 0.0
+        )
 
         for st_id, (meta, obs_list) in station_data.items():
             # Process sampled observations to build event trajectories
@@ -205,7 +211,12 @@ class FlashFloodPipelineRunner:
                 is_storm = (current_obs.precipitation_1h_mm or 0.0) >= 15.0
 
                 if is_stride or is_storm:
-                    history = obs_list[max(0, i - 6) : i + 1]
+                    prediction_time = datetime.fromisoformat(current_obs.timestamp.replace("Z", "+00:00"))
+                    available_by = prediction_time - timedelta(minutes=ghcnh_latency_minutes)
+                    history = [
+                        obs for obs in obs_list[max(0, i - 6) : i + 1]
+                        if datetime.fromisoformat(obs.timestamp.replace("Z", "+00:00")) <= available_by
+                    ]
 
                     traj = self.trajectory_builder.build_trajectory(
                         station_meta=meta,
