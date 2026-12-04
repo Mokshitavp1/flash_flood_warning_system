@@ -29,6 +29,10 @@
     "patch_size_pixels": 32,
     "spatial_resolution_km": 2.0
   },
+  "data_availability": {
+    "ghcnh_latency_minutes": 0,
+    "goes_latency_minutes": 0
+  },
   "terrain": {
     "dem_source": "USGS_3DEP_GeoTIFF",
     "dem_source_resolution_m": 30.0,
