@@ -73,10 +73,11 @@ class SatelliteTrajectoryBuilder:
         self.patch_size = patch_size
         self.gee_client = gee_client or GEEClient(patch_size=patch_size)
 
-        # Generate offset steps e.g. [-120, -90, -60, -30, 0, 30, 60, 90, 120]
+        # Generate a causal history ending at prediction time, e.g.
+        # [-240, -210, ..., -30, 0] for a four-hour window at 30-minute cadence.
         max_offset = int(window_hours * 60)
         self.offset_minutes_list: List[int] = list(
-            range(-max_offset, max_offset + step_minutes, step_minutes)
+            range(-max_offset, 1, step_minutes)
         )
 
     def _create_placeholder_patch(self, num_channels: int = 3) -> List[List[List[float]]]:

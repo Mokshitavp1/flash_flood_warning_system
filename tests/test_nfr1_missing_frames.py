@@ -105,7 +105,7 @@ class TestNFR1MissingFramesIntegrity(unittest.TestCase):
         manifest = MissingFrameManifest()
 
         builder = SatelliteTrajectoryBuilder(
-            window_hours=2.0,
+            window_hours=4.0,
             step_minutes=30,
             tolerance_minutes=7.5,
             patch_size=16,

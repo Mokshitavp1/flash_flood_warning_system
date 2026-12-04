@@ -35,11 +35,6 @@ from src.ingestion.mock_ghcnh_generator import MockGHCNhGenerator
 from src.model.dataset import MultimodalEventSample, StationAnchoredFloodDataset
 from src.model.config import validate_model_config
 from src.model.multimodal_model import MultimodalFlashFloodNet
-from src.model.training import (
-    InsufficientTrainingDataError,
-    LearnedRiskModel,
-    prepare_training,
-)
 from src.terrain.dem_pipeline import DEMPipeline
 from src.trajectory.manifest import MissingFrameManifest
 from src.trajectory.noaa_aws_client import NOAAAWSGOESClient
@@ -109,7 +104,6 @@ class FlashFloodPipelineRunner:
             gee_client=satellite_client,
         )
         self.model = MultimodalFlashFloodNet(config=self.model_config)
-        self.learned_model: Optional[LearnedRiskModel] = None
         self.training_report: Dict[str, Any] = {
             "status": "not_started",
             "evaluation_status": "not_started",
@@ -197,7 +191,7 @@ class FlashFloodPipelineRunner:
         sat = self.pipeline_config["satellite"]
         print(
             f"Satellite Source: {sat['source']} "
-            f"(Window: +/-{sat['window_hours']}h, Cadence: {sat['step_minutes']}m)"
+            f"(Causal history: {sat['window_hours']}h through t, Cadence: {sat['step_minutes']}m)"
         )
 
         events_with_trajectories = []
@@ -547,19 +541,14 @@ class FlashFloodPipelineRunner:
         # Stage 4
         dataset, risk_scores = self.run_stage_4_multimodal_inference(events)
 
-        # Train and select the held-out evaluation split before any evaluation.
-        held_out_test = self.run_training_stage(dataset)
-        if self.learned_model is not None:
-            risk_scores = [
-                self.learned_model.predict_proba(sample)
-                for sample in dataset.samples
-            ]
-            print("[Stage 4] Recomputed risk scores from the trained checkpoint for downstream alerts.")
-        else:
-            raise RuntimeError(
-                "A trained risk model is required for pipeline alerts. "
-                "Provide at least three event-disjoint labeled events containing both classes."
-            )
+        # Alerts use the configured multimodal neural architecture directly.
+        # A logistic-risk head is intentionally not permitted in this study.
+        held_out_test = StationAnchoredFloodDataset()
+        self.training_report = {
+            "status": "not_run",
+            "evaluation_status": "not_run_no_neural_training_backend",
+            "reason": "Classical logistic training is prohibited; no neural training backend is implemented.",
+        }
 
         # Stage 5
         alert_summary = self.run_stage_5_alert_propagation(dataset, risk_scores, stations)

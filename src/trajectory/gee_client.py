@@ -111,6 +111,8 @@ class GEEClient:
         # Check if an observation is available within tolerance
         time_jitter_seconds = self.rng.uniform(-300.0, 300.0)
         matched_time = target_time.timestamp() + time_jitter_seconds
+        if matched_time > target_time.timestamp():
+            return None
 
         # Simulate geostationary gap / eclipse / missing scan
         if self.rng.random() < self.simulated_missing_rate:
@@ -155,7 +157,7 @@ class GEEClient:
             raise RuntimeError("Earth Engine client is not initialized.")
 
         start = target_time.timestamp() - tolerance_seconds
-        end = target_time.timestamp() + tolerance_seconds
+        end = target_time.timestamp()
         try:
             point = self._ee.Geometry.Point([longitude, latitude])
             collection = (
@@ -179,6 +181,8 @@ class GEEClient:
                 logger.warning("GEE image has no system:time_start near %s", target_time.isoformat())
                 return None
             matched_time = datetime.fromtimestamp(float(timestamp_ms) / 1000.0, tz=timezone.utc)
+            if matched_time > target_time:
+                return None
             time_delta = abs((matched_time - target_time).total_seconds())
             if time_delta > tolerance_seconds:
                 return None

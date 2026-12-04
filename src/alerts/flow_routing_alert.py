@@ -100,7 +100,9 @@ class DEMFlowRoutingAlertEngine:
             accum_factor = 1.0 + self.accumulation_boost_beta * terrain.flow_accumulation_log
             decay = math.exp(-self.flow_decay_alpha * channel_dist_km)
             alert_strength = trigger_risk_score * decay * accum_factor
-            alert_strength = max(0.0, min(1.0, alert_strength))
+            # Routing may attenuate risk but must not amplify the triggering
+            # station's risk probability into a stronger downstream claim.
+            alert_strength = max(0.0, min(trigger_risk_score, alert_strength))
 
             if alert_strength < self.min_alert_strength:
                 continue
