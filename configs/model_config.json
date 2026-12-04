@@ -46,14 +46,5 @@
     "dropout": 0.25,
     "output_dim": 1,
     "activation": "sigmoid"
-  },
-  "training": {
-    "backend": "pure_python_logistic_sgd",
-    "optimizer": "sgd",
-    "learning_rate": 0.05,
-    "l2": 0.0001,
-    "epochs": 100,
-    "minimum_events": 2,
-    "checkpoint_path": "outputs/training/learned_risk_model.json"
   }
 }

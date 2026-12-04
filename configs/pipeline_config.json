@@ -2,16 +2,16 @@
   "project_name": "HydroAlert",
   "version": "1.0.0",
   "region": {
-    "name": "US_Southwest_Flash_Flood_Corridor",
-    "description": "High-relief mountainous terrain with severe convective flash-flood risk (New Mexico & Colorado)",
+    "name": "Kerrville_Texas_Hill_Country",
+    "description": "Kerrville and the surrounding Texas Hill Country, a flash-flood-prone karst and river-valley region.",
     "bbox": {
-      "min_lat": 34.5,
-      "max_lat": 37.5,
-      "min_lon": -107.5,
-      "max_lon": -104.5
+      "min_lat": 29.5,
+      "max_lat": 31.0,
+      "min_lon": -100.5,
+      "max_lon": -98.5
     },
-    "elevation_range_m": [1400.0, 3800.0],
-    "high_elevation_threshold_m": 2100.0
+    "elevation_range_m": [200.0, 900.0],
+    "high_elevation_threshold_m": 600.0
   },
   "time_range": {
     "start_date": "2025-07-03T18:00:00Z",
@@ -23,7 +23,7 @@
     "gee_collection": "NOAA/GOES/16/MCMIPF",
     "bands": ["CMI_C02", "CMI_C13", "CMI_C14"],
     "band_names": ["Red_Visible", "Clean_IR_Longwave", "IR_Longwave"],
-    "window_hours": 2,
+    "window_hours": 4,
     "step_minutes": 30,
     "tolerance_minutes": 7.5,
     "patch_size_pixels": 32,

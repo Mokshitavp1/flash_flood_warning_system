@@ -90,6 +90,9 @@ class NOAAAWSGOESClient:
             candidates = self._list_candidates(target_time)
             if not candidates:
                 return None
+            candidates = [item for item in candidates if item["time"] <= target_time]
+            if not candidates:
+                return None
             candidate = min(
                 candidates,
                 key=lambda item: abs((item["time"] - target_time).total_seconds()),
