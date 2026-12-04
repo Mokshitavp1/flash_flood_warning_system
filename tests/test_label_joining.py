@@ -20,9 +20,7 @@ class TestLabelJoining(unittest.TestCase):
                     fieldnames=[
                         "station_id",
                         "timestamp_utc",
-                        "flood_label",
-                        "hours_to_onset",
-                        "nws_warning_active",
+                        "flood_onset_or_exceedance_next_1_3h",
                     ],
                 )
                 writer.writeheader()
@@ -31,16 +29,12 @@ class TestLabelJoining(unittest.TestCase):
                         {
                             "station_id": "STATION_A",
                             "timestamp_utc": "2025-07-04T01:00:00Z",
-                            "flood_label": "0",
-                            "hours_to_onset": "2",
-                            "nws_warning_active": "1",
+                            "flood_onset_or_exceedance_next_1_3h": "1",
                         },
                         {
                             "station_id": "STATION_B",
                             "timestamp_utc": "2025-07-04T01:00:00Z",
-                            "flood_label": "0",
-                            "hours_to_onset": "3",
-                            "nws_warning_active": "1",
+                            "flood_onset_or_exceedance_next_1_3h": "1",
                         },
                     ]
                 )

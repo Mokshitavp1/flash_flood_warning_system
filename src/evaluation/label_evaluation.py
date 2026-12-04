@@ -15,9 +15,7 @@ from src.model.dataset import MultimodalEventSample
 
 @dataclass(frozen=True)
 class FloodLabel:
-    flood_label: Optional[int]
-    hours_to_onset: Optional[int]
-    nws_warning_active: Optional[int]
+    flood_onset_or_exceedance_next_1_3h: Optional[int]
 
 
 def _parse_optional_int(value: str) -> Optional[int]:
@@ -32,18 +30,16 @@ def load_flood_labels(path: str | Path) -> Dict[tuple[str, str], FloodLabel]:
             timestamp = datetime.fromisoformat(row["timestamp_utc"].replace("Z", "+00:00"))
             timestamp = timestamp.astimezone(timezone.utc).isoformat()
             labels[(row["station_id"], timestamp)] = FloodLabel(
-                flood_label=_parse_optional_int(row["flood_label"]),
-                hours_to_onset=_parse_optional_int(row["hours_to_onset"]),
-                nws_warning_active=_parse_optional_int(row["nws_warning_active"]),
+                flood_onset_or_exceedance_next_1_3h=_parse_optional_int(
+                    row["flood_onset_or_exceedance_next_1_3h"]
+                ),
             )
     return labels
 
 
 def target_for_label(label: FloodLabel) -> Optional[int]:
     """Return the forecast target, excluding flooding, post-flood, and blank hours."""
-    if label.flood_label != 0 or label.hours_to_onset is None:
-        return None
-    return int(1 <= label.hours_to_onset <= 3)
+    return label.flood_onset_or_exceedance_next_1_3h
 
 
 def labeled_sample_target(
@@ -101,15 +97,7 @@ def evaluate_labeled_samples(
 
     targets = [target_for_label(label) for _, _, label in evaluated]
     timestamps = [sample.timestamp_utc for sample, _, _ in evaluated]
-    results = [
-        _metric_row(
-            "NWS warning",
-            [label.nws_warning_active or 0 for _, _, label in evaluated],
-            targets,
-            timestamps,
-            onset_timestamp,
-        )
-    ]
+    results = []
     for key, threshold in rainfall_thresholds_mm.items():
         rainfall_attr = {
             "one_hour": "rainfall_1h_mm",
