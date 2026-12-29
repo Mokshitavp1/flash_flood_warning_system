@@ -11,6 +11,7 @@ Runs all 6 stages of the HydroAlert pipeline:
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,8 +33,16 @@ class TestPipelineEndToEnd(unittest.TestCase):
             mock_gen = MockGHCNhGenerator(seed=123)
             mock_gen.write_mock_dataset(mock_data_dir, num_hours=24)
 
+            model_config_path = temp_path / "model_config.json"
+            source_config_path = Path(__file__).parents[1] / "configs" / "model_config.json"
+            model_config = json.loads(source_config_path.read_text(encoding="utf-8"))
+            model_config["training"]["manifest_path"] = str(temp_path / "event_split.json")
+            model_config["training"]["checkpoint_path"] = str(temp_path / "neural_model.json")
+            model_config_path.write_text(json.dumps(model_config), encoding="utf-8")
+
             # Initialize and run pipeline
             runner = FlashFloodPipelineRunner(
+                model_config_path=str(model_config_path),
                 satellite_client=GEEClient(seed=123, simulation=True),
                 dem_pipeline=DEMPipeline(
                     dem_loader=lambda _station: (
@@ -73,6 +82,13 @@ class TestPipelineEndToEnd(unittest.TestCase):
 
             # 4. Evaluation and ablation benchmark results created
             self.assertEqual(results["ablation_results"], {})
+            self.assertEqual(results["training"]["status"], "not_trained")
+            self.assertEqual(
+                results["training"]["evaluation_status"],
+                "skipped_no_held_out_test_split",
+            )
+            split_manifest = json.loads((temp_path / "event_split.json").read_text(encoding="utf-8"))
+            self.assertEqual(split_manifest["status"], "insufficient_training_data")
 
 
 if __name__ == "__main__":
