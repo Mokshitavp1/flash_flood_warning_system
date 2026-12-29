@@ -100,18 +100,21 @@ Earth Engine access additionally requires local Earth Engine authentication.
 
 ### Training and held-out evaluation
 
-The pure-Python multimodal network is an inference prototype with deterministic
-weights. To train a real learned risk backend, prepare at least three
-event-disjoint labeled dates and run:
+The multimodal network has deterministic, frozen modality encoders and a
+trainable neural fusion head. Training updates the neural fusion layers using
+binary cross-entropy; it does not use the legacy logistic regression backend.
+Prepare at least three event-disjoint labeled dates containing both classes in
+the training split, then run:
 
 ```bash
 python run_training.py
 ```
 
-This uses regularized logistic SGD over the canonical multimodal features,
-saves `outputs/training/learned_risk_model.json`, reloads-compatible weights,
-and reports validation plus held-out test metrics. The event split manifest is
-saved to `outputs/training/event_split.json`.
+This trains the fusion layers with regularized SGD, saves
+`outputs/training/multimodal_neural_model.json`, and reports validation plus
+held-out test metrics. The event split manifest is saved to
+`outputs/training/event_split.json`. The modality encoders remain fixed; a run
+with fewer than three distinct labeled event dates is explicitly skipped.
 
 The end-to-end pipeline applies the same rule: it trains on the train events,
 selects the best epoch using validation events, and sends only the held-out
