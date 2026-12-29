@@ -354,7 +354,7 @@ class NeuralModelTrainer:
 
     def _encoded_samples(
         self, dataset: StationAnchoredFloodDataset
-    ) -> List[Tuple[List[float], int]]:
+    ) -> List[Tuple[List[float], int, MultimodalEventSample]]:
         return [
             (
                 self.model.encode_fused_features(
@@ -364,21 +364,27 @@ class NeuralModelTrainer:
                     terrain_features=sample.terrain_features,
                 ),
                 sample.target_flood_label,
+                sample,
             )
             for sample in dataset.samples
         ]
 
     def _evaluate_encoded(
         self,
-        samples: Sequence[Tuple[List[float], int]],
+        samples: Sequence[Tuple[List[float], int, MultimodalEventSample]],
         threshold: float,
     ) -> HeldOutEvaluation:
         if not samples:
             raise InsufficientTrainingDataError("Cannot evaluate an empty event split.")
         probabilities = [
-            self.model._fusion_activations(features)[3] for features, _ in samples
+            self.model.apply_domain_prior(
+                self.model._fusion_activations(features)[3],
+                sample.tabular_features,
+                sample.terrain_features,
+            )
+            for features, _, sample in samples
         ]
-        targets = [target for _, target in samples]
+        targets = [target for _, target, _ in samples]
         clipped = [max(1e-7, min(1.0 - 1e-7, p)) for p in probabilities]
         loss = sum(
             -target * math.log(probability) - (1 - target) * math.log(1 - probability)
@@ -406,7 +412,7 @@ class NeuralModelTrainer:
         train_samples = self._encoded_samples(split.train)
         validation_samples = self._encoded_samples(split.validation)
         test_samples = self._encoded_samples(split.test)
-        if {label for _, label in train_samples} != {0, 1}:
+        if {label for _, label, _ in train_samples} != {0, 1}:
             raise InsufficientTrainingDataError(
                 "The training events must contain both flood and non-flood labels."
             )
@@ -423,7 +429,7 @@ class NeuralModelTrainer:
         history: List[Dict[str, float]] = []
 
         for epoch in range(1, epochs + 1):
-            for features, target in train_samples:
+            for features, target, _ in train_samples:
                 hidden_pre, hidden, _, probability = self.model._fusion_activations(features)
                 output_error = probability - target
                 output_weights = [row[0] for row in output.weights]
