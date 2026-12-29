@@ -46,5 +46,15 @@
     "dropout": 0.25,
     "output_dim": 1,
     "activation": "sigmoid"
+  },
+  "training": {
+    "backend": "multimodal_neural_fusion_sgd",
+    "minimum_events": 3,
+    "epochs": 100,
+    "learning_rate": 0.01,
+    "l2": 0.0001,
+    "threshold": 0.5,
+    "manifest_path": "outputs/training/event_split.json",
+    "checkpoint_path": "outputs/training/multimodal_neural_model.json"
   }
 }
