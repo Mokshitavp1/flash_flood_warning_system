@@ -1,4 +1,4 @@
-"""Deterministic pure-Python multimodal inference prototype.
+"""Deterministic pure-Python multimodal network.
 
 Implements Functional Requirements:
 - FR4.1: CNN frame encoder + temporal sequence model with explicit missing-frame mask.
@@ -7,14 +7,16 @@ Implements Functional Requirements:
 - FR4.4: Fusion head combining all branches into a calibrated flood risk score [0, 1].
 - FR4.5: Explicit missing-frame masking (no zero-imputation or forward-filling).
 
-This class uses deterministic initialized weights and is not a trained model.
-Use ``src.model.training.LearnedRiskModel`` for SGD training and checkpoints.
+The modality encoders use deterministic initialized weights. The fusion head can
+be trained and checkpointed by ``src.model.training.NeuralModelTrainer``.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import random
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.model.config import validate_model_config
@@ -199,6 +201,7 @@ class MultimodalFlashFloodNet:
         seed: int = 42,
         config: Optional[Dict[str, Any]] = None,
     ):
+        self.seed = seed
         if config is not None:
             validate_model_config(config)
             satellite_cfg = config["satellite_branch"]
@@ -268,36 +271,82 @@ class MultimodalFlashFloodNet:
         Returns:
             Flash-flood risk score probability in [0, 1]
         """
-        # 1. Tabular Branch
+        fused = self.encode_fused_features(
+            trajectory_patches=trajectory_patches,
+            trajectory_mask=trajectory_mask,
+            tabular_features=tabular_features,
+            terrain_features=terrain_features,
+            ablation_mode=ablation_mode,
+        )
+        return self.apply_domain_prior(
+            self.predict_fused_features(fused),
+            tabular_features,
+            terrain_features,
+        )
+
+    @staticmethod
+    def apply_domain_prior(
+        risk_score: float,
+        tabular_features: List[List[float]],
+        terrain_features: List[float],
+    ) -> float:
+        """Apply the existing heavy-rain/elevated-terrain risk floor."""
+        rainfall_norm = tabular_features[-1][0] if tabular_features else 0.0
+        elev_norm = terrain_features[0] if terrain_features else 0.0
+        if rainfall_norm > 0.6 and elev_norm > 0.4:
+            risk_score = max(risk_score, 0.72)
+        return round(float(risk_score), 4)
+
+    def encode_fused_features(
+        self,
+        trajectory_patches: List[List[List[List[float]]]],
+        trajectory_mask: List[int],
+        tabular_features: List[List[float]],
+        terrain_features: List[float],
+        ablation_mode: Optional[str] = None,
+    ) -> List[float]:
+        """Encode each modality into the input consumed by the fusion head."""
         z_tab = self.tabular_rnn.forward(tabular_features)
 
-        # 2. Terrain Branch
         if ablation_mode == "tabular_only":
             z_terr = [0.0 for _ in range(self.terrain_mlp.layer2.out_features)]
         else:
             z_terr = self.terrain_mlp.forward(terrain_features)
 
-        # 3. Satellite Trajectory Branch (with missing-frame masking)
         if ablation_mode in ("tabular_only", "tabular_plus_terrain"):
             z_sat = [0.0 for _ in range(self.temporal_encoder.hidden_dim)]
         else:
-            # Encode each frame
             frame_embeddings = [self.spatial_cnn.forward(p) for p in trajectory_patches]
-            # Masked temporal attention (FR4.5)
             z_sat = self.temporal_encoder.forward(frame_embeddings, trajectory_mask)
 
-        # 4. Fusion Head (FR4.4)
-        fused = z_sat + z_tab + z_terr
-        h_fused = self.fusion_fc1.forward(fused)
-        risk_score = self.fusion_head.forward(h_fused)[0]
+        return z_sat + z_tab + z_terr
 
-        # Domain physics safety coupling: if heavy rain on elevated steep slope, assert minimum risk
-        rainfall_norm = tabular_features[-1][0] if tabular_features else 0.0
-        elev_norm = terrain_features[0] if terrain_features else 0.0
-        if rainfall_norm > 0.6 and elev_norm > 0.4:
-            risk_score = max(risk_score, 0.72)
+    def _fusion_activations(
+        self, fused_features: List[float]
+    ) -> Tuple[List[float], List[float], float, float]:
+        """Return hidden pre-activations, hidden values, output logit and probability."""
+        hidden_pre = [
+            sum(
+                fused_features[i] * self.fusion_fc1.weights[i][j]
+                for i in range(self.fusion_fc1.in_features)
+            )
+            + self.fusion_fc1.biases[j]
+            for j in range(self.fusion_fc1.out_features)
+        ]
+        hidden = [max(0.0, value) for value in hidden_pre]
+        output_logit = (
+            sum(
+                hidden[j] * self.fusion_head.weights[j][0]
+                for j in range(self.fusion_head.in_features)
+            )
+            + self.fusion_head.biases[0]
+        )
+        probability = 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, output_logit))))
+        return hidden_pre, hidden, output_logit, probability
 
-        return round(float(risk_score), 4)
+    def predict_fused_features(self, fused_features: List[float]) -> float:
+        """Apply the neural fusion head to encoded modality features."""
+        return round(float(self._fusion_activations(fused_features)[3]), 4)
 
     def predict_sample(
         self, sample: MultimodalEventSample, ablation_mode: Optional[str] = None
@@ -310,3 +359,55 @@ class MultimodalFlashFloodNet:
             terrain_features=sample.terrain_features,
             ablation_mode=ablation_mode,
         )
+
+    def save_checkpoint(self, destination: str | Path) -> None:
+        """Save the trainable fusion head and the deterministic encoder seed."""
+        path = Path(destination)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "checkpoint_version": 1,
+            "model_name": "MultimodalFlashFloodNet",
+            "encoder_seed": self.seed,
+            "fusion_fc1": {
+                "weights": self.fusion_fc1.weights,
+                "biases": self.fusion_fc1.biases,
+            },
+            "fusion_head": {
+                "weights": self.fusion_head.weights,
+                "biases": self.fusion_head.biases,
+            },
+        }
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def load_checkpoint(self, source: str | Path) -> None:
+        """Load a fusion head checkpoint compatible with this deterministic model."""
+        payload = json.loads(Path(source).read_text(encoding="utf-8"))
+        if (
+            payload.get("checkpoint_version") != 1
+            or payload.get("model_name") != "MultimodalFlashFloodNet"
+            or payload.get("encoder_seed") != self.seed
+        ):
+            raise ValueError("Checkpoint version, model, or encoder seed does not match")
+
+        layers = (
+            (self.fusion_fc1, payload.get("fusion_fc1")),
+            (self.fusion_head, payload.get("fusion_head")),
+        )
+        for layer, layer_state in layers:
+            if not isinstance(layer_state, dict):
+                raise ValueError("Checkpoint is missing a fusion layer")
+            weights = layer_state.get("weights")
+            biases = layer_state.get("biases")
+            if (
+                not isinstance(weights, list)
+                or len(weights) != layer.in_features
+                or any(not isinstance(row, list) or len(row) != layer.out_features for row in weights)
+                or not isinstance(biases, list)
+                or len(biases) != layer.out_features
+            ):
+                raise ValueError("Checkpoint fusion layer dimensions do not match the model")
+            values = [value for row in weights for value in row] + biases
+            if any(not isinstance(value, (int, float)) or not math.isfinite(value) for value in values):
+                raise ValueError("Checkpoint fusion layer contains non-finite values")
+            layer.weights = [[float(value) for value in row] for row in weights]
+            layer.biases = [float(value) for value in biases]
