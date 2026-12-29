@@ -12,10 +12,9 @@ Wires every stage of the pipeline together with real function calls:
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -29,12 +28,16 @@ from src.evaluation.label_evaluation import (
     load_flood_labels,
     print_label_evaluation_table,
 )
-from src.evaluation.metrics import BinaryClassificationMetrics
 from src.ingestion.ghcnh_parser import GHCNhObservation, GHCNhParser, StationMetadata
 from src.ingestion.mock_ghcnh_generator import MockGHCNhGenerator
-from src.model.dataset import MultimodalEventSample, StationAnchoredFloodDataset
+from src.model.dataset import StationAnchoredFloodDataset
 from src.model.config import validate_model_config
 from src.model.multimodal_model import MultimodalFlashFloodNet
+from src.model.training import (
+    InsufficientTrainingDataError,
+    NeuralModelTrainer,
+    prepare_training,
+)
 from src.terrain.dem_pipeline import DEMPipeline
 from src.trajectory.manifest import MissingFrameManifest
 from src.trajectory.noaa_aws_client import NOAAAWSGOESClient
@@ -202,7 +205,7 @@ class FlashFloodPipelineRunner:
             "ghcnh_latency_minutes", 0.0
         )
 
-        for st_id, (meta, obs_list) in station_data.items():
+        for meta, obs_list in station_data.values():
             # Process sampled observations to build event trajectories
             for i in range(3, len(obs_list)):
                 current_obs = obs_list[i]
@@ -433,10 +436,7 @@ class FlashFloodPipelineRunner:
                 "[Stage 6] Evaluation skipped: no event-disjoint held-out test split "
                 "is available. Training samples will not be evaluated."
             )
-            return {
-                "evaluation_status": "skipped_no_held_out_test_split",
-                "reason": self.training_report.get("reason", "Training was not completed."),
-            }
+            return {}
         dataset = evaluation_dataset
         print(f"\n==================================================")
         print(f"STAGE 6: Evaluation & Multi-Stage Ablation Benchmark")
@@ -446,6 +446,7 @@ class FlashFloodPipelineRunner:
         harness = AblationHarness(
             model=self.model,
             dem_pipeline=self.dem_pipeline,
+            risk_threshold=self.model_config["training"].get("threshold", 0.5),
             rainfall_thresholds_mm=self.pipeline_config["baselines"]["rainfall_thresholds_mm"],
         )
         results = harness.run_all_stages(dataset.samples, stations_meta=stations)
@@ -457,6 +458,7 @@ class FlashFloodPipelineRunner:
                 [self.model.predict_sample(sample) for sample in dataset.samples],
                 labels,
                 self.pipeline_config["baselines"]["rainfall_thresholds_mm"],
+                model_threshold=self.model_config["training"].get("threshold", 0.5),
             )
             print_label_evaluation_table(label_results)
 
@@ -492,16 +494,23 @@ class FlashFloodPipelineRunner:
         self, dataset: StationAnchoredFloodDataset
     ) -> StationAnchoredFloodDataset:
         """Train on event-disjoint data and return only the held-out test set."""
-        manifest_path = Path("outputs/training/event_split.json")
-        checkpoint_path = self.model_config["training"].get(
-            "checkpoint_path", "outputs/training/learned_risk_model.json"
-        )
         training_cfg = self.model_config["training"]
         try:
             split = prepare_training(
                 dataset,
-                manifest_path=manifest_path,
+                manifest_path=training_cfg["manifest_path"],
                 minimum_events=training_cfg.get("minimum_events", 3),
+            )
+            trainer = NeuralModelTrainer(
+                self.model,
+                learning_rate=training_cfg["learning_rate"],
+                l2=training_cfg["l2"],
+            )
+            self.training_report = trainer.fit(
+                split,
+                epochs=training_cfg["epochs"],
+                checkpoint_path=training_cfg["checkpoint_path"],
+                threshold=training_cfg.get("threshold", 0.5),
             )
         except InsufficientTrainingDataError as exc:
             self.training_report = {
@@ -513,15 +522,6 @@ class FlashFloodPipelineRunner:
             print(f"[Training] NOT STARTED: {exc}")
             return StationAnchoredFloodDataset()
 
-        self.learned_model = LearnedRiskModel(
-            learning_rate=training_cfg["learning_rate"],
-            l2=training_cfg["l2"],
-        )
-        self.training_report = self.learned_model.fit(
-            split,
-            epochs=training_cfg["epochs"],
-            checkpoint_path=checkpoint_path,
-        )
         self.training_report["status"] = "trained"
         self.training_report["evaluation_status"] = "held_out_test_only"
         self.training_report["train_sample_count"] = len(split.train)
@@ -547,19 +547,15 @@ class FlashFloodPipelineRunner:
         events = self.run_stage_2_trajectories(ingested)
 
         # Stage 3
-        terrain_feats = self.run_stage_3_terrain(stations)
+        self.run_stage_3_terrain(stations)
 
         # Stage 4
         dataset, risk_scores = self.run_stage_4_multimodal_inference(events)
 
-        # Alerts use the configured multimodal neural architecture directly.
-        # A logistic-risk head is intentionally not permitted in this study.
-        held_out_test = StationAnchoredFloodDataset()
-        self.training_report = {
-            "status": "not_run",
-            "evaluation_status": "not_run_no_neural_training_backend",
-            "reason": "Classical logistic training is prohibited; no neural training backend is implemented.",
-        }
+        # Fit only on train events; Stage 6 receives only the untouched test split.
+        held_out_test = self.run_training_stage(dataset)
+        if held_out_test.samples:
+            risk_scores = [self.model.predict_sample(sample) for sample in dataset.samples]
 
         # Stage 5
         alert_summary = self.run_stage_5_alert_propagation(dataset, risk_scores, stations)
