@@ -1,9 +1,8 @@
 """Event-disjoint training and learned checkpoint support for HydroAlert.
 
-The pure-Python multimodal network is an inference prototype with deterministic
-weights. This module provides a real, dependency-free SGD backend that learns a
-regularized logistic risk head from multimodal sample features. It enforces
-event-disjoint splits before training and persists learned checkpoints.
+The multimodal network uses deterministic, frozen modality encoders and a
+trainable neural fusion head. Training is event-disjoint and checkpoints only
+the learned fusion weights; the logistic backend remains for legacy experiments.
 """
 
 from __future__ import annotations
@@ -12,10 +11,11 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 import math
-from typing import Any, Dict, Iterable, List, Sequence, Tuple
+from typing import Any, Dict, List, Sequence, Tuple
 
 from src.model.dataset import MultimodalEventSample, StationAnchoredFloodDataset
 from src.evaluation.metrics import BinaryClassificationMetrics, SkillScoreEvaluator
+from src.model.multimodal_model import MultimodalFlashFloodNet
 
 
 class InsufficientTrainingDataError(ValueError):
@@ -114,7 +114,35 @@ def prepare_training(
     minimum_events: int = 3,
 ) -> EventSplit:
     """Validate and record a scientifically defensible event split."""
-    split = split_by_event(dataset.samples, minimum_events=minimum_events)
+    try:
+        split = split_by_event(dataset.samples, minimum_events=minimum_events)
+        if {sample.target_flood_label for sample in split.train.samples} != {0, 1}:
+            raise InsufficientTrainingDataError(
+                "The training events must contain both flood and non-flood labels."
+            )
+    except InsufficientTrainingDataError as exc:
+        available_events = sorted({_event_name(sample) for sample in dataset.samples})
+        path = Path(manifest_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "event_names": {"train": [], "validation": [], "test": []},
+                    "counts": {
+                        "train": 0,
+                        "validation": 0,
+                        "test": 0,
+                        "total": len(dataset),
+                    },
+                    "available_event_dates": available_events,
+                    "status": "insufficient_training_data",
+                    "reason": str(exc),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        raise
     save_training_manifest(split, manifest_path)
     return split
 
@@ -303,3 +331,161 @@ class LearnedRiskModel:
             learning_rate=payload.get("learning_rate", 0.05),
             l2=payload.get("l2", 1e-4),
         )
+
+
+class NeuralModelTrainer:
+    """Train the MultimodalFlashFloodNet neural fusion head with binary cross-entropy."""
+
+    backend_name = "multimodal_neural_fusion_sgd"
+
+    def __init__(
+        self,
+        model: MultimodalFlashFloodNet,
+        learning_rate: float = 0.01,
+        l2: float = 1e-4,
+    ):
+        if learning_rate <= 0:
+            raise ValueError("learning_rate must be positive")
+        if l2 < 0:
+            raise ValueError("l2 must not be negative")
+        self.model = model
+        self.learning_rate = learning_rate
+        self.l2 = l2
+
+    def _encoded_samples(
+        self, dataset: StationAnchoredFloodDataset
+    ) -> List[Tuple[List[float], int]]:
+        return [
+            (
+                self.model.encode_fused_features(
+                    trajectory_patches=sample.trajectory_patches,
+                    trajectory_mask=sample.trajectory_mask,
+                    tabular_features=sample.tabular_features,
+                    terrain_features=sample.terrain_features,
+                ),
+                sample.target_flood_label,
+            )
+            for sample in dataset.samples
+        ]
+
+    def _evaluate_encoded(
+        self,
+        samples: Sequence[Tuple[List[float], int]],
+        threshold: float,
+    ) -> HeldOutEvaluation:
+        if not samples:
+            raise InsufficientTrainingDataError("Cannot evaluate an empty event split.")
+        probabilities = [
+            self.model._fusion_activations(features)[3] for features, _ in samples
+        ]
+        targets = [target for _, target in samples]
+        clipped = [max(1e-7, min(1.0 - 1e-7, p)) for p in probabilities]
+        loss = sum(
+            -target * math.log(probability) - (1 - target) * math.log(1 - probability)
+            for probability, target in zip(clipped, targets)
+        ) / len(targets)
+        predictions = [int(probability >= threshold) for probability in probabilities]
+        return HeldOutEvaluation(
+            loss=round(loss, 6),
+            threshold=threshold,
+            metrics=SkillScoreEvaluator.evaluate(predictions, targets),
+        )
+
+    def fit(
+        self,
+        split: EventSplit,
+        epochs: int = 100,
+        checkpoint_path: str | Path = "outputs/training/multimodal_neural_model.json",
+        threshold: float = 0.5,
+    ) -> Dict[str, Any]:
+        """Fit the fusion layers, select on validation, checkpoint, and test once."""
+        if epochs < 1:
+            raise ValueError("epochs must be positive")
+        if not split.train.samples or not split.test.samples:
+            raise InsufficientTrainingDataError("Train and test splits must both be non-empty.")
+        train_samples = self._encoded_samples(split.train)
+        validation_samples = self._encoded_samples(split.validation)
+        test_samples = self._encoded_samples(split.test)
+        if {label for _, label in train_samples} != {0, 1}:
+            raise InsufficientTrainingDataError(
+                "The training events must contain both flood and non-flood labels."
+            )
+
+        fusion = self.model.fusion_fc1
+        output = self.model.fusion_head
+        best_validation_loss = float("inf")
+        best_state = (
+            [row[:] for row in fusion.weights],
+            fusion.biases[:],
+            [row[:] for row in output.weights],
+            output.biases[:],
+        )
+        history: List[Dict[str, float]] = []
+
+        for epoch in range(1, epochs + 1):
+            for features, target in train_samples:
+                hidden_pre, hidden, _, probability = self.model._fusion_activations(features)
+                output_error = probability - target
+                output_weights = [row[0] for row in output.weights]
+                hidden_errors = [
+                    output_error * output_weights[j] if hidden_pre[j] > 0.0 else 0.0
+                    for j in range(fusion.out_features)
+                ]
+
+                for j in range(output.in_features):
+                    output.weights[j][0] -= self.learning_rate * (
+                        output_error * hidden[j] + self.l2 * output.weights[j][0]
+                    )
+                output.biases[0] -= self.learning_rate * output_error
+                for i, feature in enumerate(features):
+                    for j in range(fusion.out_features):
+                        fusion.weights[i][j] -= self.learning_rate * (
+                            hidden_errors[j] * feature + self.l2 * fusion.weights[i][j]
+                        )
+                for j in range(fusion.out_features):
+                    fusion.biases[j] -= self.learning_rate * hidden_errors[j]
+
+            train_evaluation = self._evaluate_encoded(train_samples, threshold)
+            entry = {"epoch": float(epoch), "train_loss": train_evaluation.loss}
+            if validation_samples:
+                validation = self._evaluate_encoded(validation_samples, threshold)
+                entry["validation_loss"] = validation.loss
+                if validation.loss < best_validation_loss:
+                    best_validation_loss = validation.loss
+                    best_state = (
+                        [row[:] for row in fusion.weights],
+                        fusion.biases[:],
+                        [row[:] for row in output.weights],
+                        output.biases[:],
+                    )
+            else:
+                best_state = (
+                    [row[:] for row in fusion.weights],
+                    fusion.biases[:],
+                    [row[:] for row in output.weights],
+                    output.biases[:],
+                )
+            history.append(entry)
+
+        fusion.weights, fusion.biases, output.weights, output.biases = best_state
+        self.model.save_checkpoint(checkpoint_path)
+        return {
+            "backend": self.backend_name,
+            "trained_components": ["fusion_fc1", "fusion_head"],
+            "frozen_components": [
+                "spatial_cnn",
+                "temporal_encoder",
+                "tabular_rnn",
+                "terrain_mlp",
+            ],
+            "epochs": epochs,
+            "history": history,
+            "validation": (
+                self._evaluate_encoded(validation_samples, threshold).to_dict()
+                if validation_samples
+                else None
+            ),
+            "held_out_test": self._evaluate_encoded(test_samples, threshold).to_dict(),
+            "checkpoint": str(checkpoint_path),
+            "event_names": split.event_names,
+        }
