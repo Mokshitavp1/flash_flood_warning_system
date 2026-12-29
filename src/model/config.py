@@ -63,3 +63,18 @@ def validate_model_config(config: Dict[str, Any]) -> None:
         raise ValueError("model config terrain mlp_hidden_dims must match the pure-Python model ([16, 16])")
     if config.get("fusion_head", {}).get("fusion_hidden_dims") != [32]:
         raise ValueError("model config fusion_head.fusion_hidden_dims must match the pure-Python model ([32])")
+
+    training = config.get("training")
+    if not isinstance(training, dict) or training.get("backend") != "multimodal_neural_fusion_sgd":
+        raise ValueError("model config training.backend must be multimodal_neural_fusion_sgd")
+    if not isinstance(training.get("minimum_events"), int) or training["minimum_events"] < 3:
+        raise ValueError("model config training.minimum_events must be at least 3")
+    if not isinstance(training.get("epochs"), int) or training["epochs"] < 1:
+        raise ValueError("model config training.epochs must be positive")
+    if training.get("learning_rate", 0) <= 0 or training.get("l2", -1) < 0:
+        raise ValueError("model config training.learning_rate must be positive and l2 non-negative")
+    if not 0 < training.get("threshold", 0) <= 1:
+        raise ValueError("model config training.threshold must be in (0, 1]")
+    for path_key in ("manifest_path", "checkpoint_path"):
+        if not isinstance(training.get(path_key), str) or not training[path_key]:
+            raise ValueError(f"model config training.{path_key} must be a non-empty path")
